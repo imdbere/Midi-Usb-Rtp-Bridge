@@ -11,7 +11,8 @@
         "format": "cpp",
         "initializer_list": "cpp",
         "span": "cpp",
-        "text_encoding": "cpp"
+        "text_encoding": "cpp",
+        "cstdio": "cpp"
     },
     "idf.pythonInstallPath": "/Users/aaron/.platformio/penv/bin/python"
 }
