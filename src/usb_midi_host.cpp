@@ -10,9 +10,12 @@ UsbMidiHost::UsbMidiHost()
     , _deviceHandle(nullptr)
     , _transfer(nullptr)
     , _ready(false)
+    , _transferPending(false)
+    , _needsCleanup(false)
     , _pollInterval(1)
     , _lastPoll(0)
     , _eventFlags(0)
+    , _claimedInterface(-1)
     , _callback(nullptr)
 {
 }
@@ -50,18 +53,62 @@ void UsbMidiHost::begin() {
 }
 
 void UsbMidiHost::task() {
-    // Handle USB Host library events
-    usb_host_lib_handle_events(1, &_eventFlags);
-    usb_host_client_handle_events(_clientHandle, 1);
+    // Handle USB Host library events (processes connect/disconnect at library level)
+    usb_host_lib_handle_events(0, &_eventFlags);
+    
+    // Process pending device free events so new devices can connect
+    if (_eventFlags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
+        LOG("[USB] All devices freed, ready for new connection\n");
+    }
+    
+    // Handle client-level events (DEV_GONE, NEW_DEV)
+    usb_host_client_handle_events(_clientHandle, 0);
+    
+    // Deferred cleanup: wait for in-flight transfer to complete before freeing
+    if (_needsCleanup && !_transferPending) {
+        cleanupDevice();
+    }
     
     // Poll for MIDI data if ready
-    if (_ready && _transfer) {
+    if (_ready && _transfer && !_transferPending) {
         unsigned long now = millis();
         if (now - _lastPoll >= _pollInterval) {
             _lastPoll = now;
-            usb_host_transfer_submit(_transfer);
+            esp_err_t err = usb_host_transfer_submit(_transfer);
+            if (err == ESP_OK) {
+                _transferPending = true;
+            }
+            // Don't log errors here - they're expected during disconnect
         }
     }
+}
+
+void UsbMidiHost::cleanupDevice() {
+    LOG("[USB] Cleaning up device...\n");
+    
+    // Mark as not ready first to stop any new transfers
+    _ready = false;
+    _needsCleanup = false;
+    
+    // Release claimed interface
+    if (_claimedInterface >= 0 && _deviceHandle) {
+        usb_host_interface_release(_clientHandle, _deviceHandle, _claimedInterface);
+        _claimedInterface = -1;
+    }
+    
+    // Free transfer
+    if (_transfer) {
+        usb_host_transfer_free(_transfer);
+        _transfer = nullptr;
+    }
+    
+    // Close device
+    if (_deviceHandle) {
+        usb_host_device_close(_clientHandle, _deviceHandle);
+        _deviceHandle = nullptr;
+    }
+    
+    LOG("[USB] Cleanup complete, waiting for new device...\n");
 }
 
 void UsbMidiHost::clientEventCallback(const usb_host_client_event_msg_t* event, void* arg) {
@@ -87,6 +134,8 @@ void UsbMidiHost::clientEventCallback(const usb_host_client_event_msg_t* event, 
             err = usb_host_get_active_config_descriptor(self->_deviceHandle, &configDesc);
             if (err != ESP_OK) {
                 LOG("[USB] Get config failed: %d\n", err);
+                usb_host_device_close(self->_clientHandle, self->_deviceHandle);
+                self->_deviceHandle = nullptr;
                 return;
             }
             
@@ -97,19 +146,18 @@ void UsbMidiHost::clientEventCallback(const usb_host_client_event_msg_t* event, 
         case USB_HOST_CLIENT_EVENT_DEV_GONE: {
             LOG("[USB] Device disconnected\n");
             
-            // Clean up transfer
-            if (self->_transfer) {
-                usb_host_transfer_free(self->_transfer);
-                self->_transfer = nullptr;
-            }
-            
-            // Close device
-            if (self->_deviceHandle) {
-                usb_host_device_close(self->_clientHandle, self->_deviceHandle);
-                self->_deviceHandle = nullptr;
-            }
-            
+            // Stop accepting new transfers immediately
             self->_ready = false;
+            
+            if (self->_transferPending) {
+                // A transfer is still in-flight. Defer cleanup until the
+                // transfer callback fires (it will see _ready==false and
+                // won't re-submit). Then task() will call cleanupDevice().
+                self->_needsCleanup = true;
+            } else {
+                // No transfer pending, clean up immediately
+                self->cleanupDevice();
+            }
             break;
         }
         
@@ -121,7 +169,13 @@ void UsbMidiHost::clientEventCallback(const usb_host_client_event_msg_t* event, 
 void UsbMidiHost::transferCallback(usb_transfer_t* transfer) {
     UsbMidiHost* self = static_cast<UsbMidiHost*>(transfer->context);
     
-    if (transfer->status == USB_TRANSFER_STATUS_COMPLETED && transfer->actual_num_bytes >= 4) {
+    self->_transferPending = false;
+    
+    // Only process data if the transfer succeeded and device is still active
+    if (self->_ready && 
+        transfer->status == USB_TRANSFER_STATUS_COMPLETED && 
+        transfer->actual_num_bytes >= 4) {
+        
         // USB MIDI packets are 4 bytes each, there can be multiple per transfer
         size_t numPackets = transfer->actual_num_bytes / 4;
         
@@ -138,10 +192,8 @@ void UsbMidiHost::transferCallback(usb_transfer_t* transfer) {
         }
     }
     
-    // Re-submit transfer if still ready
-    if (self->_ready) {
-        usb_host_transfer_submit(transfer);
-    }
+    // Do NOT re-submit here. Let task() handle polling.
+    // This avoids race conditions during disconnect.
 }
 
 void UsbMidiHost::processConfigDescriptor(const usb_config_desc_t* config) {
@@ -177,6 +229,8 @@ void UsbMidiHost::processConfigDescriptor(const usb_config_desc_t* config) {
                     continue;
                 }
                 
+                _claimedInterface = interfaceNum;
+                
                 // Search for IN endpoint within this interface
                 uint16_t searchOffset = offset + descLength;
                 while (searchOffset < totalLength) {
@@ -191,7 +245,6 @@ void UsbMidiHost::processConfigDescriptor(const usb_config_desc_t* config) {
                     // Endpoint descriptor
                     if (searchType == USB_B_DESCRIPTOR_TYPE_ENDPOINT && searchLen >= 7) {
                         uint8_t epAddr = ptr[searchOffset + 2];
-                        uint8_t epAttr = ptr[searchOffset + 3];
                         uint16_t maxPacketSize = ptr[searchOffset + 4] | (ptr[searchOffset + 5] << 8);
                         uint8_t interval = ptr[searchOffset + 6];
                         
@@ -215,6 +268,7 @@ void UsbMidiHost::processConfigDescriptor(const usb_config_desc_t* config) {
                             _transfer->num_bytes = maxPacketSize;
                             
                             _pollInterval = (interval > 0) ? interval : 1;
+                            _transferPending = false;
                             _ready = true;
                             
                             LOG("[USB] MIDI device ready\n");
@@ -227,6 +281,7 @@ void UsbMidiHost::processConfigDescriptor(const usb_config_desc_t* config) {
                 
                 // If we didn't find an endpoint, release the interface
                 usb_host_interface_release(_clientHandle, _deviceHandle, interfaceNum);
+                _claimedInterface = -1;
             }
         }
         
@@ -245,6 +300,7 @@ void UsbMidiHost::processConfigDescriptor(const usb_config_desc_t* config) {
         _transfer->num_bytes = 64;
         
         _pollInterval = 1;
+        _transferPending = false;
         _ready = true;
         
         LOG("[USB] Using fallback endpoint\n");

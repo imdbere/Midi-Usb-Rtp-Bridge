@@ -19,7 +19,6 @@ UsbMidiHost usbMidi;
 int8_t rtpConnections = 0;
 
 // Create AppleMIDI instance
-// Note: We use a placeholder name here; it gets set properly after ETH init
 APPLEMIDI_CREATE_INSTANCE(NetworkUDP, rtpMidi, "MIDI-Bridge", DEFAULT_CONTROL_PORT);
 
 // Forward USB MIDI to RTP-MIDI
@@ -164,6 +163,12 @@ void begin() {
     
     // Initialize AppleMIDI
     LOG("[Bridge] Starting AppleMIDI...\n");
+    
+    // Update session name to match the device name (with MAC suffix)
+    if (Ethernet::isConnected()) {
+        ApplertpMidi.setName(Ethernet::getDeviceName());
+    }
+    
     rtpMidi.begin(MIDI_CHANNEL_OMNI);
     setupRtpMidiCallbacks();
     
