@@ -2,6 +2,10 @@
 
 A firmware for ESP32-P4 boards that bridges USB MIDI devices (keyboards, controllers, etc.) to the network via RTP-MIDI (AppleMIDI). Connect a USB MIDI device on one side and access it as a network MIDI device from your DAW on the other.
 
+## Motivation
+
+The only commercial product I could find that does this is the [DOREMiDi UR-1 Pro](https://www.doremidi.cn/h-pd-55.html) at ~$90, which doesn't seem to be readily available anywhere. An ESP32-P4 board costs a fraction of that and has all the required hardware built in.
+
 ## Hardware
 
 Written for the [Waveshare ESP32-P4-NANO](https://www.waveshare.com/esp32-p4-nano.htm), but should work with any ESP32-P4 board that has Ethernet and USB Host connectivity.
